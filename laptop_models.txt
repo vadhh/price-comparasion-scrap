@@ -1,0 +1,30 @@
+ASUS ROG Strix G16 2024
+ASUS TUF Gaming A15 2024
+ASUS Vivobook 14 M1405YA
+ASUS Zenbook 14 OLED UX3405
+Acer Aspire 5 A515-58M
+Acer Nitro V 15 ANV15-51
+Acer Swift Go 14 SFG14-73
+Apple MacBook Air M3
+Apple MacBook Pro M3
+Dell Inspiron 15 3520
+Dell Latitude 5540
+Dell XPS 14 9440
+HP 14s-dq5xxx
+HP Envy x360 14-fc0xxx
+HP Pavilion 15-eg3xxx
+HP Victus 16-r1xxx
+Lenovo IdeaPad Slim 3 15IRH8
+Lenovo IdeaPad Slim 5 14ABR8
+Lenovo Legion 5 16IRX9
+Lenovo LOQ 15IRX9
+Lenovo ThinkPad E14 Gen 5
+Lenovo Yoga Slim 7 14IMH9
+MSI Bravo 15 D7VF
+MSI Katana 15 B13VFK
+MSI Modern 14 C13M
+Samsung Galaxy Book4
+Samsung Galaxy Book4 Pro
+Xiaomi RedmiBook 15
+Xiaomi Notebook Pro 120G
+Huawei MateBook D14 2024
