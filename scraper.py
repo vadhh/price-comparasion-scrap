@@ -1,9 +1,9 @@
+import argparse
 import json
 import time
 import random
 import logging
 import re
-import sys
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import quote_plus
@@ -22,9 +22,16 @@ log = logging.getLogger(__name__)
 LAPTOP_MODELS_FILE = Path(__file__).parent / "laptop_models.txt"
 OUTPUT_FILE = Path(__file__).parent / "laptop_price_comparison.xlsx"
 DEBUG_DIR = Path(__file__).parent / "debug"
+CHECKPOINT_FILE = Path(__file__).parent / ".checkpoint.json"
 
 FUZZY_MATCH_THRESHOLD = 45
 REQUEST_DELAY_RANGE = (2, 5)
+MAX_RETRIES = 2
+
+CAPTCHA_SIGNALS = [
+    "captcha", "verify", "robot", "unusual traffic",
+    "blocked", "challenge", "recaptcha", "hcaptcha",
+]
 
 
 def load_laptop_models() -> list[str]:
@@ -40,6 +47,32 @@ def _parse_price(price_str: str) -> int:
     if not price_str:
         return 0
     return int(re.sub(r"[^\d]", "", price_str) or 0)
+
+
+def _is_blocked(page) -> bool:
+    try:
+        text = page.evaluate("document.body ? document.body.innerText.toLowerCase() : ''")
+        return any(sig in text for sig in CAPTCHA_SIGNALS)
+    except Exception:
+        return False
+
+
+def _save_checkpoint(results: list[dict]):
+    CHECKPOINT_FILE.write_text(json.dumps(results, ensure_ascii=False, indent=2))
+    log.info("Checkpoint saved (%d models)", len(results))
+
+
+def _load_checkpoint() -> list[dict]:
+    if CHECKPOINT_FILE.exists():
+        data = json.loads(CHECKPOINT_FILE.read_text())
+        log.info("Resuming from checkpoint (%d models already done)", len(data))
+        return data
+    return []
+
+
+def _clear_checkpoint():
+    if CHECKPOINT_FILE.exists():
+        CHECKPOINT_FILE.unlink()
 
 
 def _best_match(query: str, products: list[dict], source: str) -> dict | None:
@@ -95,7 +128,7 @@ def _create_browser(pw):
     browser = pw.chromium.launch(
         headless=True,
         args=[
-            "--no-sandbox",
+            "--disable-setuid-sandbox",
             "--disable-blink-features=AutomationControlled",
             "--disable-dev-shm-usage",
         ],
@@ -119,34 +152,60 @@ def _create_browser(pw):
     return browser, context
 
 
-def search_tokopedia_pw(page, query: str, debug: bool = False) -> dict | None:
+def search_tokopedia_pw(context, page, query: str, debug: bool = False) -> dict | None:
     from playwright.sync_api import TimeoutError as PwTimeout
     url = TOKOPEDIA_SEARCH_URL.format(query=quote_plus(query))
-    try:
-        page.goto(url, wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(4000)
-        page.evaluate("window.scrollTo(0, 1000)")
-        page.wait_for_timeout(2000)
 
-        if debug:
-            DEBUG_DIR.mkdir(exist_ok=True)
-            slug = re.sub(r"[^a-z0-9]+", "_", query.lower())[:40]
-            page.screenshot(path=str(DEBUG_DIR / f"tp_{slug}.png"))
-            with open(DEBUG_DIR / f"tp_{slug}.html", "w") as f:
-                f.write(page.content())
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(4000)
+            page.evaluate("window.scrollTo(0, 1000)")
+            page.wait_for_timeout(2000)
 
-        products = _extract_tokopedia_products(page)
-        if not products:
-            log.warning("Tokopedia: no results for '%s'", query)
+            if _is_blocked(page):
+                log.warning("Tokopedia: CAPTCHA/block detected for '%s' (attempt %d/%d)", query, attempt, MAX_RETRIES)
+                if attempt < MAX_RETRIES:
+                    page.close()
+                    page = context.new_page()
+                    _rate_limit()
+                    continue
+                return None
+
+            if debug:
+                DEBUG_DIR.mkdir(exist_ok=True)
+                slug = re.sub(r"[^a-z0-9]+", "_", query.lower())[:40]
+                page.screenshot(path=str(DEBUG_DIR / f"tp_{slug}.png"))
+                with open(DEBUG_DIR / f"tp_{slug}.txt", "w") as f:
+                    f.write(page.content())
+
+            products = _extract_tokopedia_products(page)
+            if products:
+                return _best_match(query, products, source="tokopedia")
+
+            if attempt < MAX_RETRIES:
+                log.warning("Tokopedia: 0 products for '%s', retrying with fresh page (%d/%d)", query, attempt, MAX_RETRIES)
+                page.close()
+                page = context.new_page()
+                _rate_limit()
+                continue
+
+            log.warning("Tokopedia: no results for '%s' after %d attempts", query, MAX_RETRIES)
             return None
-        return _best_match(query, products, source="tokopedia")
 
-    except PwTimeout:
-        log.error("Tokopedia timeout for '%s'", query)
-        return None
-    except Exception as e:
-        log.error("Tokopedia failed for '%s': %s", query, e)
-        return None
+        except PwTimeout:
+            log.error("Tokopedia timeout for '%s' (attempt %d/%d)", query, attempt, MAX_RETRIES)
+            if attempt < MAX_RETRIES:
+                page.close()
+                page = context.new_page()
+                _rate_limit()
+                continue
+            return None
+        except Exception as e:
+            log.error("Tokopedia failed for '%s': %s", query, e)
+            return None
+
+    return None
 
 
 def _extract_tokopedia_products(page) -> list[dict]:
@@ -262,34 +321,60 @@ def _extract_tokopedia_products(page) -> list[dict]:
     return products
 
 
-def search_bukalapak_pw(page, query: str, debug: bool = False) -> dict | None:
+def search_bukalapak_pw(context, page, query: str, debug: bool = False) -> dict | None:
     from playwright.sync_api import TimeoutError as PwTimeout
     url = BUKALAPAK_SEARCH_URL.format(query=quote_plus(query))
-    try:
-        page.goto(url, wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(4000)
-        page.evaluate("window.scrollTo(0, 800)")
-        page.wait_for_timeout(2000)
 
-        if debug:
-            DEBUG_DIR.mkdir(exist_ok=True)
-            slug = re.sub(r"[^a-z0-9]+", "_", query.lower())[:40]
-            page.screenshot(path=str(DEBUG_DIR / f"bl_{slug}.png"))
-            with open(DEBUG_DIR / f"bl_{slug}.html", "w") as f:
-                f.write(page.content())
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(4000)
+            page.evaluate("window.scrollTo(0, 800)")
+            page.wait_for_timeout(2000)
 
-        products = _extract_bukalapak_products(page)
-        if not products:
-            log.warning("Bukalapak: no results for '%s'", query)
+            if _is_blocked(page):
+                log.warning("Bukalapak: CAPTCHA/block detected for '%s' (attempt %d/%d)", query, attempt, MAX_RETRIES)
+                if attempt < MAX_RETRIES:
+                    page.close()
+                    page = context.new_page()
+                    _rate_limit()
+                    continue
+                return None
+
+            if debug:
+                DEBUG_DIR.mkdir(exist_ok=True)
+                slug = re.sub(r"[^a-z0-9]+", "_", query.lower())[:40]
+                page.screenshot(path=str(DEBUG_DIR / f"bl_{slug}.png"))
+                with open(DEBUG_DIR / f"bl_{slug}.txt", "w") as f:
+                    f.write(page.content())
+
+            products = _extract_bukalapak_products(page)
+            if products:
+                return _best_match(query, products, source="bukalapak")
+
+            if attempt < MAX_RETRIES:
+                log.warning("Bukalapak: 0 products for '%s', retrying with fresh page (%d/%d)", query, attempt, MAX_RETRIES)
+                page.close()
+                page = context.new_page()
+                _rate_limit()
+                continue
+
+            log.warning("Bukalapak: no results for '%s' after %d attempts", query, MAX_RETRIES)
             return None
-        return _best_match(query, products, source="bukalapak")
 
-    except PwTimeout:
-        log.error("Bukalapak timeout for '%s'", query)
-        return None
-    except Exception as e:
-        log.error("Bukalapak failed for '%s': %s", query, e)
-        return None
+        except PwTimeout:
+            log.error("Bukalapak timeout for '%s' (attempt %d/%d)", query, attempt, MAX_RETRIES)
+            if attempt < MAX_RETRIES:
+                page.close()
+                page = context.new_page()
+                _rate_limit()
+                continue
+            return None
+        except Exception as e:
+            log.error("Bukalapak failed for '%s': %s", query, e)
+            return None
+
+    return None
 
 
 def _extract_bukalapak_products(page) -> list[dict]:
@@ -545,53 +630,90 @@ def build_excel(results: list[dict], output_path: Path | None = None):
 # ============================================================================
 
 
-def run_playwright_mode(models: list[str], debug: bool = False):
+def run_playwright_mode(models: list[str], debug: bool = False, output: Path = OUTPUT_FILE):
     from playwright.sync_api import sync_playwright
 
-    results = []
+    results = _load_checkpoint()
+    done_models = {r["model"] for r in results}
+    remaining = [m for m in models if m not in done_models]
     total = len(models)
+
+    if not remaining:
+        log.info("All %d models already completed (checkpoint). Rebuilding Excel.", total)
+        build_excel(results, output_path=output)
+        _clear_checkpoint()
+        return results
 
     with sync_playwright() as pw:
         browser, context = _create_browser(pw)
         page_tp = context.new_page()
         page_bp = context.new_page()
 
-        for i, model in enumerate(models, 1):
-            log.info("--- [%d/%d] Searching: %s ---", i, total, model)
+        try:
+            for model in remaining:
+                idx = len(results) + 1
+                log.info("--- [%d/%d] Searching: %s ---", idx, total, model)
 
-            log.info("Searching Tokopedia...")
-            tp_result = search_tokopedia_pw(page_tp, model, debug=debug)
-            _rate_limit()
+                log.info("Searching Tokopedia...")
+                tp_result = search_tokopedia_pw(context, page_tp, model, debug=debug)
+                _rate_limit()
 
-            log.info("Searching Bukalapak...")
-            bp_result = search_bukalapak_pw(page_bp, model, debug=debug)
-            _rate_limit()
+                log.info("Searching Bukalapak...")
+                bp_result = search_bukalapak_pw(context, page_bp, model, debug=debug)
+                _rate_limit()
 
-            results.append({
-                "model": model,
-                "tokopedia": tp_result,
-                "bukalapak": bp_result,
-            })
+                results.append({
+                    "model": model,
+                    "tokopedia": tp_result,
+                    "bukalapak": bp_result,
+                })
 
-            found_tp = f"Rp{tp_result['price']:,}" if tp_result else "NOT FOUND"
-            found_bp = f"Rp{bp_result['price']:,}" if bp_result else "NOT FOUND"
-            log.info("Result: Tokopedia=%s, Bukalapak=%s", found_tp, found_bp)
+                _save_checkpoint(results)
+
+                found_tp = f"Rp{tp_result['price']:,}" if tp_result else "NOT FOUND"
+                found_bp = f"Rp{bp_result['price']:,}" if bp_result else "NOT FOUND"
+                log.info("Result: Tokopedia=%s, Bukalapak=%s", found_tp, found_bp)
+
+        except KeyboardInterrupt:
+            log.warning("Interrupted. Progress saved to checkpoint (%d/%d done).", len(results), total)
+            log.warning("Run again to resume.")
+            browser.close()
+            return results
 
         browser.close()
 
+    build_excel(results, output_path=output)
+    _clear_checkpoint()
     return results
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Compare laptop prices between Tokopedia and Bukalapak.",
+    )
+    parser.add_argument(
+        "--output", "-o",
+        type=Path,
+        default=OUTPUT_FILE,
+        help="Output Excel file path (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Save screenshots and page source to ./debug/ for inspection",
+    )
+    return parser.parse_args()
+
+
 def main():
-    debug = "--debug" in sys.argv
+    args = parse_args()
     models = load_laptop_models()
     log.info("Loaded %d laptop models", len(models))
     log.info("Running Playwright scraper (headless browser)...")
     log.info("Tip: Run from a residential IP for best results.")
     log.info("     Datacenter IPs may be blocked by Tokopedia/Bukalapak.")
 
-    results = run_playwright_mode(models, debug=debug)
-    build_excel(results)
+    results = run_playwright_mode(models, debug=args.debug, output=args.output)
 
     found_tp = sum(1 for r in results if r["tokopedia"])
     found_bp = sum(1 for r in results if r["bukalapak"])
@@ -599,7 +721,7 @@ def main():
     log.info("Total models:        %d", len(models))
     log.info("Found on Tokopedia:  %d/%d", found_tp, len(models))
     log.info("Found on Bukalapak:  %d/%d", found_bp, len(models))
-    log.info("Output file:         %s", OUTPUT_FILE)
+    log.info("Output file:         %s", args.output)
 
 
 if __name__ == "__main__":
